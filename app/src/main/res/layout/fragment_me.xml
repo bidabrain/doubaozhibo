@@ -141,7 +141,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:gravity="center"
-            android:text="数据来源：doubaozhibo.com"
+            android:text="数据来源：xixizb.com（原 doubaozhibo.com）"
             android:textColor="?attr/colorOnSurfaceVariant"
             android:textSize="12sp" />
     </LinearLayout>

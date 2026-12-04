@@ -1,198 +1,124 @@
 # 豆包直播 App · 接口逻辑说明
 
-本文记录 App 使用的所有网络接口、调用顺序和数据处理方式。接口均来自网站 `https://www.doubaozhibo.com` 的前端（Nuxt）所调用的公开 JSON 接口，**无需登录**。对应代码见 [`Api.kt`](../app/src/main/java/com/doubao/live/Api.kt) 和 [`Updater.kt`](../app/src/main/java/com/doubao/live/Updater.kt)。
+原站 `www.doubaozhibo.com` 已 301 跳转到 **西西直播 `https://www.xixizb.com`**（2026-12 改版），App 已改为对接新站。新站前端同样是 Nuxt，以下接口均为其前端调用的公开 JSON 接口，**无需登录**。对应代码见 [`Api.kt`](../app/src/main/java/com/doubao/live/Api.kt)、[`PlayerActivity.kt`](../app/src/main/java/com/doubao/live/PlayerActivity.kt) 和 [`Updater.kt`](../app/src/main/java/com/doubao/live/Updater.kt)。
 
 ## 总体流程
 
 ```
-直播页  ── GET /api/v1/home/rooms ───────────────┐
-赛程页  ── GET /api/v1/home/schedules ───────────┤  得到 playId（如 1249-9-2）
+直播页  ── GET /api/v1/matches/window?from=昨天&to=今天  → 过滤 status=live
+赛程页  ── GET /api/v1/matches/window?from=..&to=..     → 每次 3 天，往后翻
+                                                  ▼  得到比赛 id（如 860）
+播放页  ── GET /api/v1/matches/{id}/page               比赛信息 + 直播信号列表
+        ── WebView 打开 {playerOrigin}/play/line/{信号id}   网站官方播放器页面
                                                   ▼
-播放页  ── GET /api/v1/public/signals/{playId}        比赛信息 + 同场所有线路
-        ── GET /api/v1/public/signals/{playId}/play   真实直播流地址（m3u8）
-                                                  ▼
-        ExoPlayer 播放 m3u8（302 跳转到 CDN，自动跟随）
-
 我的页  ── GET api.github.com/repos/bidabrain/doubaozhibo/releases/latest
         ── 下载 Release 中的 APK → 调起系统安装器
 ```
+
+与旧站最大的不同：
+- 没有“直播间列表”接口了，一切以**比赛**为单位，每场比赛下挂若干直播信号。
+- 接口**不再支持分类 / 搜索参数**，App 在本地按 `sport` / `isImportant` / 队名过滤。
+- 直播流不能再由 App 直接拉取（CDN 对非官方播放器页面的请求返回 403），改为 WebView 加载网站自己的播放器页面，与网站 iframe 嵌入的方式一致。
 
 ## 通用约定
 
 | 项目 | 说明 |
 | --- | --- |
-| 基础地址 | `https://www.doubaozhibo.com` |
-| 请求头 | `User-Agent` 使用手机 Chrome UA；`Referer: https://www.doubaozhibo.com/`（目前接口不校验，加上更稳妥） |
-| 响应包装 | `{"success": true, "code": 0, "data": {...}}`；失败时 `success=false`，`message` 为原因（如 `接口不存在`） |
-| 时间格式 | 所有时间为 **UTC**，如 `2026-11-08T16:30:00Z`，App 内转换为手机本地时区显示（`Times.parse/format`） |
-| 图片地址 | 封面等字段可能是相对路径（`/uploads/signals/3565.jpg?...`），需拼接基础地址（`Api.abs()`）；球队 logo 一般是 `https://www.rtmpcdn.com/...` 完整地址 |
-| playId | 形如 `{比赛id}-{来源}-{序号}`，例如 `1249-9-2`。来自各接口里的 `url: "/play/1249-9-2"`，去掉 `/play/` 前缀即得 |
+| 基础地址 | `https://www.xixizb.com` |
+| 响应格式 | **直接返回 JSON**，没有旧站的 `{success, code, data}` 包装；接口不存在时为 HTTP 404 空响应 |
+| 时间格式 | 比赛时间 `startsAt` 为 **UTC**，如 `2026-12-04T19:30:00Z`，App 转换为手机本地时区显示 |
+| 日期参数 | `from` / `to` 按 **北京时间（Asia/Shanghai）** 划分日期！设备不在东八区时必须换算（`Times.day()`），否则会错开一天 |
+| 图片地址 | 队徽、联赛 logo 为 `https://www.rtmpcdn.com/uploads/...` 完整地址 |
 
-## 1. 直播间列表
+## 1. 比赛窗口（直播 + 赛程共用）
 
 ```
-GET /api/v1/home/rooms?category={category}&pageSize=30&page={page}&q={keyword}
+GET /api/v1/matches/window?from={yyyy-MM-dd}&to={yyyy-MM-dd}
 ```
 
-| 参数 | 说明 |
-| --- | --- |
-| `category` | `all` 全部 / `important` 热门 / `football` 足球 / `basketball` 篮球 / `other` 其他 |
-| `page` | 页码，从 1 开始 |
-| `pageSize` | 每页数量，App 用 30 |
-| `q` | 搜索关键字（比赛、球队、主播），可为空 |
-
-响应 `data`：
+`from` / `to` 均包含当天，北京时间日期。响应：
 
 ```json
 {
   "items": [
     {
-      "id": 3565,
-      "title": "英超 曼联 vs 阿斯顿维拉",
-      "anchor": "咪咕(詹俊解说)",
-      "sport": "football",
-      "cover": "/uploads/signals/3565.jpg?g=...",
-      "matchId": 1249,
-      "league": "英超",
-      "status": 1,
-      "popularity": 6696,
-      "url": "/play/1249-9-2"
+      "id": 860,
+      "league": "德甲",
+      "leagueLogoPath": "https://www.rtmpcdn.com/uploads/images/competition-logos/....png",
+      "sport": "足球",
+      "home": { "id": 49, "name": "拜仁", "logoPath": "https://www.rtmpcdn.com/uploads/images/team-logos/....png" },
+      "away": { "id": 47, "name": "帕德博恩", "logoPath": "..." },
+      "startsAt": "2026-12-04T19:30:00Z",
+      "status": "live",
+      "stage": "联赛", "round": "第12轮",
+      "homeScore": 1, "awayScore": 0,
+      "isImportant": true,
+      "replayId": null,
+      "progress": { "label": "上半场", "phase": "first_half", "period": 1 }
     }
   ],
-  "total": 21, "page": 1, "pageSize": 30, "mode": "live"
+  "hasMoreBefore": true,
+  "hasMoreAfter": true
 }
 ```
 
-App 处理：
-- 每一项是一条“直播信号”，同一场比赛可能有多条（不同解说/清晰度）。
-- 分页：滚动到底部且 `已加载数 < total` 时请求 `page + 1`，按 `id` 去重后追加。
-- `status = 1` 显示 LIVE 角标。
-
-## 2. 赛程
-
-```
-GET /api/v1/home/schedules?date={yyyy-MM-dd}&days=5&category={category}&continuous=true[&cursor={nextCursor}]
-```
-
-| 参数 | 说明 |
-| --- | --- |
-| `date` | 起始日期，App 传手机当天日期 |
-| `days` | 向后取几天，网站固定为 5 |
-| `category` | 同直播列表 |
-| `continuous` | 固定 `true` |
-| `cursor` | 翻页游标，首次不传，之后传上一页返回的 `nextCursor` |
-
-响应 `data`：
-
-```json
-{
-  "items": [
-    {
-      "match": {
-        "id": 1260,
-        "league": "NBA",
-        "matchTime": "2026-11-09T00:00:00Z",
-        "sport": "basketball",
-        "home": "森林狼", "away": "爵士",
-        "homeLogo": "https://www.rtmpcdn.com/uploads/teamlogo/....png",
-        "awayLogo": "https://www.rtmpcdn.com/uploads/teamlogo/....png",
-        "homeScore": 85, "awayScore": 76,
-        "status": 1,
-        "playUrl": "/play/1260-9-1"
-      },
-      "rooms": [ { "id": 3154, "anchor": "腾讯超清3", "url": "/play/1260-9-1", ... } ]
-    }
-  ],
-  "total": 32, "hasMore": true, "nextCursor": "eyJUaWNrcyI6..."
-}
-```
-
-| `match.status` | 含义 | App 显示 |
+| `status` | 含义 | App 内部值 |
 | --- | --- | --- |
-| 0 | 未开始 | `VS` / 未开始，按钮“待开播” |
-| 1 | 进行中 | 实时比分 / ● 进行中，按钮“观看” |
-| 2 | 已完赛 | 最终比分 / 已完赛 |
+| `upcoming` | 未开始 | 0 |
+| `live` | 进行中 | 1 |
+| `finished` | 已完赛 | 2 |
 
-App 处理：
-- `playUrl` 为 `null` 且 `rooms` 为空时表示该比赛没有直播信号（按钮显示“无信号”）。
-- `playUrl` 为空时退而使用 `rooms[0].url`。
-- 分页：`hasMore=true` 且有 `nextCursor` 时继续加载；按 `match.id` 去重。
-- 按本地日期分组，插入“今天 · 11月9日 星期一”这样的日期标题。
+- `homeScore` / `awayScore` 未开赛时为 `null`。
+- `sport` 为中文（`足球` / `篮球` / …）。分类映射：热门 = `isImportant`，足球 / 篮球按 `sport`，其他 = 其余运动。
+- 直播页：取“昨天 ~ 今天”（跨零点的比赛可能记在昨天），筛出 `live`，热门优先。
+- 赛程页：从今天起每次取 3 天；当前分类下条目太少时自动继续往后取，直到 `hasMoreAfter=false`。
 
-## 3. 信号详情（比赛信息 + 线路列表）
+## 2. 比赛详情 + 直播信号
 
 ```
-GET /api/v1/public/signals/{playId}
+GET /api/v1/matches/{id}/page
 ```
 
-响应 `data`（节选）：
+响应（节选）：
 
 ```json
 {
-  "id": 3607,
-  "playId": "1392-1-1",
-  "title": "英足总杯 奥尔德姆 vs 谢周三",
-  "name": "高清直播1",
-  "playable": true,
-  "live": true,
-  "state": "正在直播",
-  "schedule": {
-    "league": "英足总杯",
-    "matchTime": "2026-11-08T17:15:00Z",
-    "home": "奥尔德姆", "away": "谢周三",
-    "homeLogo": "...", "awayLogo": "...",
-    "homeScore": 0, "awayScore": 0,
-    "status": 1
-  },
+  "match": { ...同上... },
   "signals": [
-    { "id": 3607, "name": "高清直播1", "playId": "1392-1-1", "url": "/play/1392-1-1" }
-  ]
+    { "id": 3090, "name": "咪咕超清1", "url": "https://www.rtmpcdn.com/live/migu1.m3u8" },
+    { "id": 3222, "name": "高清直播1", "url": "https://www.rtmpcdn.com/live/8bc9....m3u8" }
+  ],
+  "playbackSettings": { "playerOrigin": "https://www.kanqiuge.com", ... },
+  "homeHistory": [...], "awayHistory": [...], "headToHead": [...], "standing": {...}
 }
 ```
 
-App 处理：
-- `schedule` 用于播放页的比分栏；为 `null` 时只显示标题。
-- `signals` 是同一场比赛的所有线路，渲染成可切换的线路按钮；电视遥控器 ↑↓ / 频道键在其中循环切换，菜单键弹出列表。
+- `signals` 为空：比赛还没有直播信号（未开赛时常见）。
+- 网页上可能多显示一路“1080P直播”，那一路需要官方 App，接口不返回。
+- `GET /api/v1/matches/{id}` 只返回 `match` 本身，不含信号。
 
-## 4. 真实直播流地址（核心）
+## 3. 播放
 
 ```
-GET /api/v1/public/signals/{playId}/play
+WebView 加载 {playerOrigin}/play/line/{signal.id}
+例：https://www.kanqiuge.com/play/line/3222
 ```
 
-响应 `data`：
+- 这是网站自己用 iframe 嵌入的播放器页面（ArtPlayer + hls.js），页面只有视频本身。
+- `signals[].url` 虽然是 m3u8，但 CDN 只接受来自官方播放器页面的请求，App 直接请求会得到 403，所以不用 ExoPlayer 直接播放。
+- WebView 使用**自带 UA**：伪造与实际内核版本不一致的 UA 会被 CDN 拒绝。
+- 只允许在 `playerOrigin` 域名内导航，页面里的外链（广告等）不跳转。
+- 播放器的全屏按钮通过 `WebChromeClient.onShowCustomView` 接管。电视 / 横屏设备默认全屏，遥控器 ↑↓ / 频道键切换信号，菜单键选择线路，确认 / 播放键通过 JS 切换暂停。
+- Debug 包开启了 WebView 远程调试并把页面 console 输出到 logcat（tag `PlayerWeb`），排查播放问题时可用 `adb forward tcp:9222 localabstract:webview_devtools_remote_<pid>` 接入 DevTools。
 
-```json
-{
-  "playable": true,
-  "url": "https://www.rtmpcdn.com/live/7e441a81-0d60-4099-aa12-ca6c7a41f26e.m3u8",
-  "kind": "hls"
-}
-```
+> ⚠️ 已知：部分设备 / 网络环境下 CDN 会对播放请求返回 403（表现为播放器提示“视频播放失败”，console 中为 CORS 错误），此时同一设备上的 Chrome 也无法播放，属于服务端限制，App 侧无法处理。
 
-播放链路：
-
-1. `url` 返回 `302`，跳转到真实 CDN，例如
-   `https://play.aarray.cn/rrty/xxx.m3u8?auth_key=...&token=...`
-2. CDN 地址带 `auth_key`，**会过期**，所以 App 不缓存地址，每次播放 / 重连都重新调用本接口。
-3. ExoPlayer 使用 OkHttp 数据源（自动跟随跳转），根据 `kind` 指定类型：
-   - `hls` 或地址含 `.m3u8` → `APPLICATION_M3U8`
-   - `dash` 或含 `.mpd` → `APPLICATION_MPD`
-   - 其他（flv / mp4）交给 ExoPlayer 自动识别
-4. `playable=false` 或 `url` 为空 → 显示“该信号暂未开播”。
-
-错误与重连（`PlayerActivity`）：
-- `ERROR_CODE_BEHIND_LIVE_WINDOW`（直播窗口落后）→ 跳回直播点重新 `prepare()`。
-- 其他播放错误 → 2 秒后重新请求本接口拿新地址，最多重试 5 次；成功播放后计数清零。
-
-## 5. 应用内更新（GitHub Releases）
+## 4. 应用内更新（GitHub Releases）
 
 ```
 GET https://api.github.com/repos/bidabrain/doubaozhibo/releases/latest
 Accept: application/vnd.github+json
 ```
-
-使用的字段：
 
 | 字段 | 用途 |
 | --- | --- |
@@ -209,23 +135,20 @@ Accept: application/vnd.github+json
 3. Android 8+ 需“允许安装未知应用”权限：未授权时跳转系统设置页，返回后自动继续安装；部分电视盒子没有该设置页，则直接尝试安装。
 4. 所有 Release 都用同一把签名（本机 `~/.android/debug.keystore`，CI 从 secret `DEBUG_KEYSTORE_BASE64` 还原），因此可以直接覆盖安装。
 
-> ⚠️ 前提：该接口匿名访问，**仓库必须是公开的**（或另建一个公开仓库专门放 Release），否则返回 404，App 会提示“找不到发布版本”。匿名请求有 GitHub 速率限制（每 IP 每小时 60 次），足够正常使用。
+> ⚠️ 前提：该接口匿名访问，**仓库必须是公开的**，否则返回 404。匿名请求有 GitHub 速率限制（每 IP 每小时 60 次）。
 
-另外，App 启动时会静默检查一次，有新版本时在“我的”标签上显示红点。
+App 启动时会静默检查一次，有新版本时在“我的”标签上显示红点。
 
 ## 未使用 / 已知的其他接口
 
-网站还有以下接口，App 目前未使用，记录备查：
-
 | 接口 | 说明 |
 | --- | --- |
-| `GET /api/v1/public/pushes/signal/{signalId}` | 信号推送配置 |
-| `GET /api/v1/audience/match/{matchId}/view` | 观看人数统计 |
-| `POST /api/v1/hubs/live/negotiate` | SignalR 实时比分推送（WebSocket） |
-| `POST /api/v1/chat/bootstrap`、`/api/v1/chat/rooms/-{matchId}/history` | 聊天室 |
-| `GET /api/v1/user/me` | 当前登录用户（未登录返回 401） |
+| `GET /api/v1/matches/live-scores?ids=1,2,3` | 批量实时比分（网站列表页轮询用） |
+| `POST /api/v1/live-rooms/hub/negotiate` | SignalR 实时推送（WebSocket） |
+| `POST /api/v1/audience/join`、`/heartbeat` | 观看人数统计 |
+| `GET /api/v1/members/auth/me` | 当前登录用户（未登录返回 401） |
 
 ## 风险提示
 
-- 以上接口均为网站前端的内部接口，没有公开文档，网站改版时可能变化。若 App 出现“接口不存在”或解析失败，按本文的方法在浏览器开发者工具中重新抓包对照即可。
-- 直播画面中的广告（如“推荐买球网址”）是直播源本身压制在画面里的，App 无法去除。
+- 以上均为网站前端内部接口，没有公开文档，网站改版时可能变化。若 App 出现“接口不存在 (404)”或解析失败，在浏览器开发者工具中重新抓包对照即可。
+- 直播画面中的广告是直播源本身压制在画面里的，App 无法去除。

@@ -125,5 +125,14 @@ object Times {
     fun format(iso: String, pattern: String): String =
         parse(iso)?.let { SimpleDateFormat(pattern, Locale.getDefault()).format(it) } ?: iso.replace('T', ' ').take(16)
 
-    fun today(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    fun today(): String = day(0)
+
+    /** 网站按北京时间划分日期（/matches/window 的 from/to） */
+    private val SITE_TZ: TimeZone = TimeZone.getTimeZone("Asia/Shanghai")
+
+    /** 相对今天偏移 offset 天的北京时间日期 yyyy-MM-dd，用于接口参数 */
+    fun day(offset: Int): String {
+        val cal = java.util.Calendar.getInstance(SITE_TZ).apply { add(java.util.Calendar.DAY_OF_MONTH, offset) }
+        return SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = SITE_TZ }.format(cal.time)
+    }
 }

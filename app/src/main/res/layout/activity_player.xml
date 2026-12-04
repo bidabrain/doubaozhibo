@@ -13,11 +13,20 @@
         android:layout_height="220dp"
         android:background="#000000">
 
-        <androidx.media3.ui.PlayerView
-            android:id="@+id/playerView"
+        <WebView
+            android:id="@+id/web"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            app:show_buffering="when_playing" />
+            android:background="#000000"
+            android:focusable="true" />
+
+        <!-- 网页播放器进入全屏时，系统给出的全屏视图放在这里 -->
+        <FrameLayout
+            android:id="@+id/customView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#000000"
+            android:visibility="gone" />
 
         <TextView
             android:id="@+id/message"
@@ -135,12 +144,11 @@
                 app:singleSelection="true" />
 
             <TextView
-                android:id="@+id/streamUrl"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="20dp"
+                android:text="画面卡住可点击当前信号重新加载，或切换其他信号"
                 android:textColor="#666666"
-                android:textIsSelectable="true"
                 android:textSize="11sp" />
         </LinearLayout>
     </ScrollView>

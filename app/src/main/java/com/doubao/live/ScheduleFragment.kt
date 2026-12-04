@@ -30,16 +30,14 @@ class ScheduleFragment : Fragment(), Reselectable {
     private val b get() = _b!!
 
     private val adapter = ScheduleAdapter { m ->
-        val id = m.playId
-        when {
-            id == null -> Toast.makeText(requireContext(), "这场比赛暂无直播信号", Toast.LENGTH_SHORT).show()
-            m.status == 2 -> Toast.makeText(requireContext(), "比赛已结束", Toast.LENGTH_SHORT).show()
-            else -> PlayerActivity.start(requireContext(), id)
-        }
+        if (m.status == 2) Toast.makeText(requireContext(), "比赛已结束", Toast.LENGTH_SHORT).show()
+        else PlayerActivity.start(requireContext(), m.id)
     }
+    /** 已加载的全部比赛（未按分类过滤） */
     private val matches = mutableListOf<Match>()
     private var category = "all"
-    private var cursor: String? = null
+    /** 下一次要加载的起始日（相对今天的天数） */
+    private var nextDay = 0
     private var hasMore = false
     private var loading: Job? = null
 
@@ -49,7 +47,7 @@ class ScheduleFragment : Fragment(), Reselectable {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        b.categories.chips.setupCategories(category) { category = it; reload() }
+        b.categories.chips.setupCategories(category) { category = it; render(); fillPage() }
 
         val grid = GridLayoutManager(requireContext(), spanCount())
         grid.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
@@ -89,8 +87,8 @@ class ScheduleFragment : Fragment(), Reselectable {
     private fun reload() {
         loading?.cancel()
         matches.clear()
-        cursor = null
-        hasMore = false
+        nextDay = 0
+        hasMore = true
         adapter.submit(emptyList())
         fetch()
     }
@@ -100,18 +98,35 @@ class ScheduleFragment : Fragment(), Reselectable {
         fetch()
     }
 
+    private fun visible() = matches.filter { it.inCategory(category) }
+
+    private fun render() {
+        adapter.submit(buildRows(visible()))
+    }
+
+    /** 当前分类下条目太少、无法滚动触发加载时，自动多拉几天 */
+    private fun fillPage() {
+        if (visible().size < 8) loadMore()
+    }
+
     private fun fetch() {
         b.empty.visibility = View.GONE
-        if (cursor == null) b.refresh.isRefreshing = true
+        if (matches.isEmpty()) b.refresh.isRefreshing = true
         loading = viewLifecycleOwner.lifecycleScope.launch {
             try {
-                val res = Api.schedules(Times.today(), category, cursor)
-                val known = matches.mapTo(HashSet()) { it.id }
-                matches += res.items.filter { it.id !in known }
-                cursor = res.nextCursor
-                hasMore = res.hasMore
-                adapter.submit(buildRows(matches))
-                if (matches.isEmpty()) {
+                // 每次取 3 天；分类在本地过滤，结果太少时继续往后取（最多再取 3 次）
+                var rounds = 0
+                do {
+                    val from = nextDay
+                    val res = Api.matches(Times.day(from), Times.day(from + 2))
+                    nextDay = from + 3
+                    hasMore = res.hasMoreAfter
+                    val known = matches.mapTo(HashSet()) { it.id }
+                    matches += res.items.filter { it.id !in known }
+                    rounds++
+                } while (hasMore && visible().size < 8 && rounds < 4)
+                render()
+                if (visible().isEmpty()) {
                     b.empty.text = "近期暂无赛程"
                     b.empty.visibility = View.VISIBLE
                 }
@@ -215,12 +230,12 @@ class ScheduleAdapter(private val onClick: (Match) -> Unit) : RecyclerView.Adapt
 
         when (m.status) {
             1 -> {
-                b.score.text = "${m.homeScore} - ${m.awayScore}"
-                b.status.text = "● 进行中"
+                b.score.text = m.scoreText
+                b.status.text = "● " + m.progress.ifEmpty { "进行中" }
                 b.status.setTextColor(live)
             }
             2 -> {
-                b.score.text = "${m.homeScore} - ${m.awayScore}"
+                b.score.text = m.scoreText
                 b.status.text = "已完赛"
                 b.status.setTextColor(onVariant)
             }
@@ -231,11 +246,10 @@ class ScheduleAdapter(private val onClick: (Match) -> Unit) : RecyclerView.Adapt
             }
         }
 
-        val watchable = m.playId != null && m.status == 1
-        b.action.text = when {
-            watchable -> "观看"
-            m.status == 2 -> "完赛"
-            m.playId == null -> "无信号"
+        val watchable = m.status == 1
+        b.action.text = when (m.status) {
+            1 -> "观看"
+            2 -> "完赛"
             else -> "待开播"
         }
         b.action.backgroundTintList = ColorStateList.valueOf(if (watchable) primary else variant)

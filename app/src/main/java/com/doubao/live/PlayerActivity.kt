@@ -1,5 +1,6 @@
 package com.doubao.live
 
+import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
@@ -13,52 +14,51 @@ import android.util.Rational
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
-import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import coil.load
 import com.doubao.live.databinding.ActivityPlayerBinding
 import com.google.android.material.chip.Chip
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-@OptIn(UnstableApi::class)
+/**
+ * 播放页：新站（西西直播）的直播流只允许在其官方播放器页面中播放，
+ * 所以这里用 WebView 打开 {playerOrigin}/play/line/{信号id}，与网站本身的嵌入方式一致。
+ */
 class PlayerActivity : AppCompatActivity() {
 
     companion object {
-        const val EXTRA_PLAY_ID = "playId"
-        private const val MAX_RETRY = 5
+        const val EXTRA_MATCH_ID = "matchId"
 
-        fun start(ctx: Context, playId: String) {
-            ctx.startActivity(Intent(ctx, PlayerActivity::class.java).putExtra(EXTRA_PLAY_ID, playId))
+        fun start(ctx: Context, matchId: Int) {
+            ctx.startActivity(Intent(ctx, PlayerActivity::class.java).putExtra(EXTRA_MATCH_ID, matchId))
         }
     }
 
     private lateinit var b: ActivityPlayerBinding
-    private var player: ExoPlayer? = null
-    private var playId = ""
+    private var matchId = 0
     private var lines: List<SignalLine> = emptyList()
+    private var lineId = 0
+    private var playerOrigin = ""
     private var fullscreen = false
     private var tv = false
-    private var retry = 0
-    private var job: Job? = null
+
+    /** 网页播放器自己的全屏视图 */
+    private var customView: View? = null
+    private var customCallback: WebChromeClient.CustomViewCallback? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,122 +66,97 @@ class PlayerActivity : AppCompatActivity() {
         setContentView(b.root)
 
         tv = isTv()
-        playId = intent.getStringExtra(EXTRA_PLAY_ID).orEmpty()
-        b.playerView.keepScreenOn = true
-        b.playerView.setFullscreenButtonClickListener { setFullscreen(it) }
-        // 直播不需要上一个/下一个/快进快退
-        b.playerView.setShowPreviousButton(false)
-        b.playerView.setShowNextButton(false)
-        b.playerView.setShowRewindButton(false)
-        b.playerView.setShowFastForwardButton(false)
+        matchId = intent.getIntExtra(EXTRA_MATCH_ID, 0)
+        b.web.keepScreenOn = true
+        initWebView()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
-                    // 遥控器：控制栏显示时先收起
-                    tv && b.playerView.isControllerFullyVisible -> b.playerView.hideController()
+                    customView != null -> customCallback?.onCustomViewHidden()
                     fullscreen && phoneForcedLandscape -> setFullscreen(false)
                     else -> finish()
                 }
             }
         })
 
-        initPlayer()
         loadDetail()
-        startStream()
 
         // 电视 / 横屏设备直接全屏
         setFullscreen(tv || isLandscape())
         if (tv) {
-            b.playerView.requestFocus()
+            b.web.requestFocus()
             Toast.makeText(this, "遥控器 ↑↓ 切换信号，菜单键选择线路", Toast.LENGTH_LONG).show()
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.getStringExtra(EXTRA_PLAY_ID)?.let { switchLine(it) }
+        val id = intent.getIntExtra(EXTRA_MATCH_ID, 0)
+        if (id != 0 && id != matchId) {
+            matchId = id
+            lineId = 0
+            loadDetail()
+        }
     }
 
-    // ---------------- 播放器 ----------------
+    // ---------------- 播放器（WebView） ----------------
 
-    private fun initPlayer() {
-        val dataSource = OkHttpDataSource.Factory(Api.http).setUserAgent(Api.USER_AGENT)
-        player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(dataSource))
-            .build().also { p ->
-                p.playWhenReady = true
-                p.addListener(object : Player.Listener {
-                    override fun onPlaybackStateChanged(state: Int) {
-                        if (state == Player.STATE_READY) {
-                            retry = 0
-                            hideMessage()
-                        }
-                    }
-
-                    override fun onPlayerError(error: PlaybackException) {
-                        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
-                            p.seekToDefaultPosition()
-                            p.prepare()
-                            return
-                        }
-                        if (retry < MAX_RETRY) {
-                            retry++
-                            showMessage("播放中断，正在重连（$retry/$MAX_RETRY）…")
-                            // 重新拉取地址：直播流带 auth_key，可能已过期
-                            startStream(delayMs = 2000)
-                        } else {
-                            showMessage("播放失败：${error.errorCodeName}\n可尝试切换其他信号")
-                        }
-                    }
-                })
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun initWebView() {
+        with(b.web.settings) {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            cacheMode = WebSettings.LOAD_DEFAULT
+            // 保持 WebView 自带 UA：伪造的 UA 与浏览器实际版本不一致时，CDN 会拒绝请求（表现为 CORS 错误）
+        }
+        b.web.setBackgroundColor(0xFF000000.toInt())
+        b.web.webViewClient = object : WebViewClient() {
+            // 只允许停留在播放器域名内，页面里的广告等链接一律不跳转
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val host = request.url.host ?: return true
+                return host != Uri.parse(playerOrigin).host
             }
-        b.playerView.player = player
-    }
 
-    /** 调用 /play 接口提取真实流地址并播放 */
-    private fun startStream(delayMs: Long = 0) {
-        job?.cancel()
-        val id = playId
-        job = lifecycleScope.launch {
-            if (delayMs > 0) delay(delayMs)
-            if (retry == 0) showMessage("正在获取直播流…")
-            try {
-                val info = Api.play(id)
-                if (!info.playable || info.url.isEmpty()) {
-                    player?.stop()
-                    showMessage(info.message.ifEmpty { "该信号暂未开播" })
-                    return@launch
-                }
-                b.streamUrl.text = "流地址（${info.kind}）：\n${info.url}"
-                val builder = MediaItem.Builder().setUri(Uri.parse(info.url))
-                when {
-                    info.kind.equals("hls", true) || info.url.contains(".m3u8") ->
-                        builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                    info.kind.equals("dash", true) || info.url.contains(".mpd") ->
-                        builder.setMimeType(MimeTypes.APPLICATION_MPD)
-                    // flv / mp4 等交给 ExoPlayer 自动识别容器
-                }
-                player?.run {
-                    setMediaItem(builder.build())
-                    prepare()
-                    play()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                showMessage("获取直播流失败：${e.message}")
+            override fun onPageFinished(view: WebView, url: String) {
+                if (url.startsWith("http")) hideMessage()
+            }
+        }
+        if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
+        b.web.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
+                if (BuildConfig.DEBUG) android.util.Log.d("PlayerWeb", "${msg.messageLevel()} ${msg.message()} @${msg.sourceId()}:${msg.lineNumber()}")
+                return true
+            }
+
+            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                customView = view
+                customCallback = callback
+                b.customView.addView(view, ViewGroup.LayoutParams(-1, -1))
+                b.customView.visibility = View.VISIBLE
+                if (!fullscreen) setFullscreen(true)
+            }
+
+            override fun onHideCustomView() {
+                b.customView.removeAllViews()
+                b.customView.visibility = View.GONE
+                customView = null
+                customCallback = null
+                if (fullscreen && !tv && !isLandscapeDevice()) setFullscreen(false)
             }
         }
     }
 
-    private fun switchLine(newId: String) {
-        if (newId == playId) return
-        playId = newId
-        retry = 0
-        player?.stop()
+    private fun playLine(id: Int, force: Boolean = false) {
+        if (id == lineId && !force) return
+        lineId = id
         syncChips()
-        startStream()
+        if (playerOrigin.isEmpty() || id == 0) return
+        showMessage("正在加载直播…")
+        b.web.loadUrl(Api.playerUrl(playerOrigin, id))
     }
 
     /** 遥控器上下键：切换到相邻线路 */
@@ -190,45 +165,44 @@ class PlayerActivity : AppCompatActivity() {
             Toast.makeText(this, "只有一个直播信号", Toast.LENGTH_SHORT).show()
             return
         }
-        val i = lines.indexOfFirst { it.playId == playId }.coerceAtLeast(0)
+        val i = lines.indexOfFirst { it.id == lineId }.coerceAtLeast(0)
         val next = lines[(i + delta + lines.size) % lines.size]
         Toast.makeText(this, "切换到：${next.name}", Toast.LENGTH_SHORT).show()
-        switchLine(next.playId)
+        playLine(next.id)
     }
 
     private fun showLinePicker() {
         if (lines.isEmpty()) return
         val names = lines.map { it.name }.toTypedArray()
-        val current = lines.indexOfFirst { it.playId == playId }
+        val current = lines.indexOfFirst { it.id == lineId }
         MaterialAlertDialogBuilder(this)
             .setTitle("选择直播信号")
             .setSingleChoiceItems(names, current) { d, which ->
                 d.dismiss()
-                switchLine(lines[which].playId)
+                playLine(lines[which].id, force = true)
             }
             .show()
+    }
+
+    private fun togglePlay() {
+        b.web.evaluateJavascript(
+            "(function(){var v=document.querySelector('video');if(v){v.paused?v.play():v.pause();}})()", null
+        )
     }
 
     // ---------------- 遥控器按键 ----------------
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
-            val controllerHidden = !b.playerView.isControllerFullyVisible
             when (event.keyCode) {
                 KeyEvent.KEYCODE_CHANNEL_UP -> { stepLine(-1); return true }
                 KeyEvent.KEYCODE_CHANNEL_DOWN -> { stepLine(1); return true }
                 KeyEvent.KEYCODE_MENU -> { showLinePicker(); return true }
-                KeyEvent.KEYCODE_DPAD_UP -> if (fullscreen && controllerHidden) { stepLine(-1); return true }
-                KeyEvent.KEYCODE_DPAD_DOWN -> if (fullscreen && controllerHidden) { stepLine(1); return true }
-                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER ->
-                    if (fullscreen && controllerHidden) {
-                        b.playerView.showController()
-                        return true
-                    }
-                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                    player?.let { if (it.isPlaying) it.pause() else it.play() }
-                    return true
-                }
+                KeyEvent.KEYCODE_DPAD_UP -> if (fullscreen) { stepLine(-1); return true }
+                KeyEvent.KEYCODE_DPAD_DOWN -> if (fullscreen) { stepLine(1); return true }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ->
+                    if (fullscreen || event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) { togglePlay(); return true }
             }
         }
         return super.dispatchKeyEvent(event)
@@ -237,65 +211,79 @@ class PlayerActivity : AppCompatActivity() {
     // ---------------- 比赛信息 & 线路 ----------------
 
     private fun loadDetail() {
+        showMessage("正在获取直播信号…")
         lifecycleScope.launch {
             try {
-                val d = Api.signal(playId)
-                val s = d.schedule
-                if (s != null) {
-                    b.league.text = listOf(s.league, Times.format(s.matchTime, "MM-dd HH:mm"))
-                        .filter { it.isNotBlank() }.joinToString("  ")
-                    b.home.text = s.home
-                    b.away.text = s.away
-                    b.score.text = "${s.homeScore} : ${s.awayScore}"
-                    b.homeLogo.load(s.homeLogo)
-                    b.awayLogo.load(s.awayLogo)
+                val page = Api.matchPage(matchId)
+                val m = page.match
+                playerOrigin = page.playerOrigin
+                b.league.text = listOf(m.league, Times.format(m.matchTime, "MM-dd HH:mm"))
+                    .filter { it.isNotBlank() }.joinToString("  ")
+                b.home.text = m.home
+                b.away.text = m.away
+                b.score.text = if (m.homeScore != null) "${m.homeScore} : ${m.awayScore}" else "VS"
+                b.homeLogo.load(m.homeLogo)
+                b.awayLogo.load(m.awayLogo)
+                b.state.text = when (m.status) {
+                    1 -> m.progress.ifEmpty { "正在直播" }
+                    2 -> "已完赛"
+                    else -> "未开赛"
+                }
+                lines = page.lines
+                buildChips()
+                if (lines.isEmpty()) {
+                    b.web.loadUrl("about:blank")
+                    showMessage(if (m.status == 0) "比赛还未开始，暂无直播信号" else "暂无直播信号")
                 } else {
-                    b.scoreRow.visibility = View.GONE
-                    b.league.text = d.title
+                    playLine(lines.firstOrNull { it.id == lineId }?.id ?: lines.first().id, force = true)
                 }
-                b.state.text = d.state
-                lines = d.lines.ifEmpty { listOf(SignalLine(0, d.name, d.playId)) }
-                b.lines.removeAllViews()
-                val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
-                lines.forEach { line ->
-                    val chip = Chip(this@PlayerActivity).apply {
-                        text = line.name
-                        tag = line.playId
-                        isCheckable = true
-                        isCheckedIconVisible = false
-                        chipBackgroundColor = ColorStateList(states, intArrayOf(0xFFDFC79C.toInt(), 0xFF2A2D36.toInt()))
-                        setTextColor(ColorStateList(states, intArrayOf(0xFF1C1E25.toInt(), 0xFFDDDDDD.toInt())))
-                        chipStrokeWidth = 0f
-                        setOnClickListener { switchLine(line.playId) }
-                    }
-                    b.lines.addView(chip)
-                }
-                syncChips()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Toast.makeText(this@PlayerActivity, "比赛信息加载失败：${e.message}", Toast.LENGTH_SHORT).show()
+                showMessage("加载失败：${e.message}")
             }
         }
+    }
+
+    private fun buildChips() {
+        b.lines.removeAllViews()
+        val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+        lines.forEach { line ->
+            val chip = Chip(this).apply {
+                text = line.name
+                tag = line.id
+                isCheckable = true
+                isCheckedIconVisible = false
+                chipBackgroundColor = ColorStateList(states, intArrayOf(0xFFDFC79C.toInt(), 0xFF2A2D36.toInt()))
+                setTextColor(ColorStateList(states, intArrayOf(0xFF1C1E25.toInt(), 0xFFDDDDDD.toInt())))
+                chipStrokeWidth = 0f
+                // 点击当前信号 = 重新加载
+                setOnClickListener { playLine(line.id, force = true) }
+            }
+            b.lines.addView(chip)
+        }
+        syncChips()
     }
 
     private fun syncChips() {
         for (i in 0 until b.lines.childCount) {
             val chip = b.lines.getChildAt(i) as Chip
-            chip.isChecked = chip.tag == playId
+            chip.isChecked = chip.tag == lineId
         }
     }
 
     // ---------------- 全屏 / 画中画 ----------------
 
-    /** 是否是手机竖屏时点全屏按钮强制转成的横屏（区别于平板/盒子本身就是横屏） */
+    /** 是否是手机竖屏时强制转成的横屏（区别于平板/盒子本身就是横屏） */
     private var phoneForcedLandscape = false
 
     private fun isLandscape() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
+    /** 设备本身处于横屏（不是我们强制转的） */
+    private fun isLandscapeDevice() = isLandscape() && !phoneForcedLandscape
+
     private fun setFullscreen(on: Boolean) {
         fullscreen = on
-        b.playerView.setFullscreenButtonState(on)
         val ctl = WindowCompat.getInsetsController(window, window.decorView)
         val lp = b.playerBox.layoutParams as LinearLayout.LayoutParams
         if (on) {
@@ -333,35 +321,33 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (!tv && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && player?.isPlaying == true) {
+        if (!tv && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && lineId != 0) {
             enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build())
         }
     }
 
     override fun onPictureInPictureModeChanged(isInPip: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPip, newConfig)
-        b.playerView.useController = !isInPip
         b.info.visibility = if (isInPip || fullscreen) View.GONE else View.VISIBLE
     }
 
     // ---------------- 生命周期 ----------------
 
+    // 用 onStart/onStop 而不是 onResume/onPause：画中画时 Activity 处于 paused 但仍需继续播放
     override fun onStart() {
         super.onStart()
-        player?.play()
+        b.web.onResume()
     }
 
     override fun onStop() {
         super.onStop()
-        // 画中画关闭时也会走到 onStop，此时暂停
-        player?.pause()
+        b.web.onPause()
     }
 
     override fun onDestroy() {
+        b.web.loadUrl("about:blank")
+        b.web.destroy()
         super.onDestroy()
-        job?.cancel()
-        player?.release()
-        player = null
     }
 
     private fun showMessage(msg: String) {

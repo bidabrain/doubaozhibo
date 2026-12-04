@@ -4,76 +4,50 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
-/** 直播间列表项 —— 对应 /api/v1/home/rooms 的 items */
-data class Room(
-    val id: Int,
-    val title: String,
-    val anchor: String,
-    val league: String,
-    val cover: String,
-    val popularity: Int,
-    val status: Int,
-    val playId: String,
-)
-
-data class RoomPage(val items: List<Room>, val total: Int, val page: Int, val pageSize: Int)
-
-data class SignalLine(val id: Int, val name: String, val playId: String)
-
-data class Schedule(
-    val league: String,
-    val home: String,
-    val away: String,
-    val homeLogo: String,
-    val awayLogo: String,
-    val homeScore: String,
-    val awayScore: String,
-    val matchTime: String,
-)
-
-/** 信号详情 —— 对应 /api/v1/public/signals/{playId} */
-data class SignalDetail(
-    val playId: String,
-    val title: String,
-    val name: String,
-    val live: Boolean,
-    val playable: Boolean,
-    val state: String,
-    val schedule: Schedule?,
-    val lines: List<SignalLine>,
-)
-
-/** 赛程中的一场比赛 —— 对应 /api/v1/home/schedules 的 items[].match */
+/** 一场比赛 —— 对应 /api/v1/matches/window 的 items[] 和 /api/v1/matches/{id}/page 的 match */
 data class Match(
     val id: Int,
     val league: String,
+    /** 足球 / 篮球 / … */
     val sport: String,
+    val important: Boolean,
+    /** UTC，如 2026-12-04T19:30:00Z */
     val matchTime: String,
     val home: String,
     val away: String,
     val homeLogo: String,
     val awayLogo: String,
-    val homeScore: Int,
-    val awayScore: Int,
+    val homeScore: Int?,
+    val awayScore: Int?,
+    /** 0 未开始 / 1 进行中 / 2 已完赛 */
     val status: Int,
-    val playId: String?,
-    val lines: List<SignalLine>,
-)
+    /** 进行中的阶段，如“上半场”“第3节”，可能为空 */
+    val progress: String,
+) {
+    val title get() = "$league $home vs $away"
+    val scoreText get() = if (homeScore != null && awayScore != null) "$homeScore - $awayScore" else "VS"
+}
 
-data class SchedulePage(val items: List<Match>, val hasMore: Boolean, val nextCursor: String?)
+/** 一路直播信号，播放页为 {playerOrigin}/play/line/{id} */
+data class SignalLine(val id: Int, val name: String)
 
-/** 真实直播流 —— 对应 /api/v1/public/signals/{playId}/play */
-data class PlayInfo(val playable: Boolean, val url: String, val kind: String, val message: String)
+data class MatchPage(val match: Match, val lines: List<SignalLine>, val playerOrigin: String)
+
+/** /api/v1/matches/window 的结果 */
+data class MatchWindow(val items: List<Match>, val hasMoreAfter: Boolean)
 
 class ApiException(msg: String) : IOException(msg)
 
 object Api {
-    const val BASE = "https://www.doubaozhibo.com"
+    const val BASE = "https://www.xixizb.com"
+    /** 网站在 playbackSettings.playerOrigin 中下发播放器域名，取不到时用这个 */
+    private const val DEFAULT_PLAYER_ORIGIN = "https://www.kanqiuge.com"
     const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
@@ -83,153 +57,86 @@ object Api {
         .followRedirects(true)
         .followSslRedirects(true)
         .addInterceptor { chain ->
-            chain.proceed(
-                chain.request().newBuilder()
-                    .header("User-Agent", USER_AGENT)
-                    .header("Referer", "$BASE/")
-                    .build()
-            )
+            chain.proceed(chain.request().newBuilder().header("User-Agent", USER_AGENT).build())
         }
         .build()
 
     fun abs(path: String): String = when {
-        path.isEmpty() -> ""
+        path.isEmpty() || path == "null" -> ""
         path.startsWith("http") -> path
         path.startsWith("//") -> "https:$path"
         else -> BASE + (if (path.startsWith("/")) path else "/$path")
     }
 
-    private suspend fun getData(path: String): Any? = withContext(Dispatchers.IO) {
+    fun playerUrl(origin: String, lineId: Int) = "${origin.trimEnd('/')}/play/line/$lineId"
+
+    /** 新站接口直接返回 JSON，没有 success/data 包装 */
+    private suspend fun getJson(path: String): JSONObject = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(BASE + path).header("Accept", "application/json").build()
         http.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            val json = try {
-                JSONObject(body)
-            } catch (e: Exception) {
-                throw ApiException("服务器返回异常 (HTTP ${resp.code})")
+            if (resp.code == 404) throw ApiException("接口不存在 (404)，网站可能已改版")
+            if (!resp.isSuccessful) throw ApiException("服务器返回异常 (HTTP ${resp.code})")
+            try {
+                JSONObject(resp.body?.string().orEmpty())
+            } catch (e: JSONException) {
+                throw ApiException("数据解析失败")
             }
-            if (!json.optBoolean("success")) {
-                throw ApiException(json.optString("message").ifEmpty { "请求失败 (${json.optInt("code")})" })
-            }
-            json.opt("data")
         }
     }
 
-    /** category: all / important / football / basketball / other */
-    suspend fun rooms(category: String, page: Int, query: String = "", pageSize: Int = 30): RoomPage {
-        val q = URLEncoder.encode(query, "UTF-8")
-        val data = getData("/api/v1/home/rooms?category=$category&pageSize=$pageSize&page=$page&q=$q") as? JSONObject
-            ?: return RoomPage(emptyList(), 0, page, pageSize)
-        val arr = data.optJSONArray("items")
-        val list = buildList {
-            if (arr != null) for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val url = o.optString("url")
-                val playId = url.substringAfter("/play/", "").ifEmpty { continue }
-                add(
-                    Room(
-                        id = o.optInt("id"),
-                        title = o.optString("title"),
-                        anchor = o.optString("anchor"),
-                        league = o.optString("league"),
-                        cover = abs(o.optString("cover")),
-                        popularity = o.optInt("popularity"),
-                        status = o.optInt("status"),
-                        playId = playId,
-                    )
-                )
-            }
-        }
-        return RoomPage(list, data.optInt("total"), data.optInt("page", page), data.optInt("pageSize", pageSize))
+    /** 赛程窗口：from / to 为本地日期 yyyy-MM-dd（含两端） */
+    suspend fun matches(from: String, to: String): MatchWindow {
+        val d = getJson("/api/v1/matches/window?from=$from&to=$to")
+        val arr = d.optJSONArray("items") ?: JSONArray()
+        val list = (0 until arr.length()).map { parseMatch(arr.getJSONObject(it)) }
+        return MatchWindow(list, d.optBoolean("hasMoreAfter"))
     }
 
-    suspend fun signal(playId: String): SignalDetail {
-        val d = getData("/api/v1/public/signals/$playId") as? JSONObject ?: throw ApiException("信号不存在")
-        val s = d.optJSONObject("schedule")
-        val schedule = s?.let {
-            Schedule(
-                league = it.optString("league"),
-                home = it.optString("home"),
-                away = it.optString("away"),
-                homeLogo = abs(it.optString("homeLogo")),
-                awayLogo = abs(it.optString("awayLogo")),
-                homeScore = it.opt("homeScore")?.takeIf { v -> v != JSONObject.NULL }?.toString() ?: "-",
-                awayScore = it.opt("awayScore")?.takeIf { v -> v != JSONObject.NULL }?.toString() ?: "-",
-                matchTime = it.optString("matchTime"),
-            )
-        }
-        val arr = d.optJSONArray("signals")
-        val lines = buildList {
-            if (arr != null) for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                add(SignalLine(o.optInt("id"), o.optString("name"), o.optString("playId")))
-            }
-        }
-        return SignalDetail(
-            playId = d.optString("playId", playId),
-            title = d.optString("title"),
-            name = d.optString("name"),
-            live = d.optBoolean("live"),
-            playable = d.optBoolean("playable"),
-            state = d.optString("state"),
-            schedule = schedule,
-            lines = lines,
+    /** 比赛详情 + 直播信号列表 */
+    suspend fun matchPage(id: Int): MatchPage {
+        val d = getJson("/api/v1/matches/$id/page")
+        val m = d.optJSONObject("match") ?: throw ApiException("比赛不存在")
+        val arr = d.optJSONArray("signals") ?: JSONArray()
+        val lines = (0 until arr.length()).map {
+            val o = arr.getJSONObject(it)
+            SignalLine(o.optInt("id"), o.optString("name"))
+        }.filter { it.id > 0 }
+        val origin = d.optJSONObject("playbackSettings")?.optString("playerOrigin")
+            ?.takeIf { it.startsWith("http") } ?: DEFAULT_PLAYER_ORIGIN
+        return MatchPage(parseMatch(m), lines, origin)
+    }
+
+    private fun parseMatch(o: JSONObject): Match {
+        val home = o.optJSONObject("home")
+        val away = o.optJSONObject("away")
+        fun score(key: String) = if (o.isNull(key)) null else o.optInt(key)
+        return Match(
+            id = o.optInt("id"),
+            league = o.optString("league"),
+            sport = o.optString("sport"),
+            important = o.optBoolean("isImportant"),
+            matchTime = o.optString("startsAt"),
+            home = home?.optString("name").orEmpty(),
+            away = away?.optString("name").orEmpty(),
+            homeLogo = abs(home?.optString("logoPath").orEmpty()),
+            awayLogo = abs(away?.optString("logoPath").orEmpty()),
+            homeScore = score("homeScore"),
+            awayScore = score("awayScore"),
+            status = when (o.optString("status")) {
+                "live" -> 1
+                "finished" -> 2
+                else -> 0
+            },
+            progress = o.optJSONObject("progress")?.optString("label").orEmpty(),
         )
     }
+}
 
-    /**
-     * 赛程：/api/v1/home/schedules?date=yyyy-MM-dd&days=5&category=..&continuous=true[&cursor=..]
-     * status: 0 未开始 / 1 进行中 / 2 已完赛
-     */
-    suspend fun schedules(date: String, category: String, cursor: String?): SchedulePage {
-        var path = "/api/v1/home/schedules?date=$date&days=5&category=$category&continuous=true"
-        if (!cursor.isNullOrEmpty()) path += "&cursor=" + URLEncoder.encode(cursor, "UTF-8")
-        val data = getData(path) as? JSONObject ?: return SchedulePage(emptyList(), false, null)
-        val arr = data.optJSONArray("items")
-        val list = buildList {
-            if (arr != null) for (i in 0 until arr.length()) {
-                val item = arr.getJSONObject(i)
-                val m = item.optJSONObject("match") ?: continue
-                val rooms = item.optJSONArray("rooms")
-                val lines = buildList {
-                    if (rooms != null) for (j in 0 until rooms.length()) {
-                        val r = rooms.getJSONObject(j)
-                        val pid = r.optString("url").substringAfter("/play/", "")
-                        if (pid.isNotEmpty()) add(SignalLine(r.optInt("id"), r.optString("anchor"), pid))
-                    }
-                }
-                add(
-                    Match(
-                        id = m.optInt("id"),
-                        league = m.optString("league"),
-                        sport = m.optString("sport"),
-                        matchTime = m.optString("matchTime"),
-                        home = m.optString("home"),
-                        away = m.optString("away"),
-                        homeLogo = abs(m.optString("homeLogo")),
-                        awayLogo = abs(m.optString("awayLogo")),
-                        homeScore = m.optInt("homeScore"),
-                        awayScore = m.optInt("awayScore"),
-                        status = m.optInt("status"),
-                        playId = m.optString("playUrl").takeIf { it != "null" }?.substringAfter("/play/", "")
-                            ?.ifEmpty { null } ?: lines.firstOrNull()?.playId,
-                        lines = lines,
-                    )
-                )
-            }
-        }
-        val next = data.optString("nextCursor").takeIf { it.isNotEmpty() && it != "null" }
-        return SchedulePage(list, data.optBoolean("hasMore") && next != null, next)
-    }
-
-    /** 提取真实直播流地址 */
-    suspend fun play(playId: String): PlayInfo {
-        val d = getData("/api/v1/public/signals/$playId/play") as? JSONObject ?: throw ApiException("暂无直播流")
-        return PlayInfo(
-            playable = d.optBoolean("playable"),
-            url = d.optString("url"),
-            kind = d.optString("kind"),
-            message = d.optString("message"),
-        )
-    }
+/** 分类筛选（新站接口不再支持服务端分类，在本地过滤） */
+fun Match.inCategory(category: String) = when (category) {
+    "important" -> important
+    "football" -> sport == "足球"
+    "basketball" -> sport == "篮球"
+    "other" -> sport != "足球" && sport != "篮球"
+    else -> true
 }

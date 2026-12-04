@@ -1,6 +1,5 @@
 package com.doubao.live
 
-import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -25,11 +24,9 @@ class LiveFragment : Fragment(), Reselectable {
     private var _b: FragmentLiveBinding? = null
     private val b get() = _b!!
 
-    private val adapter = RoomAdapter { room -> PlayerActivity.start(requireContext(), room.playId) }
+    private val adapter = RoomAdapter { m -> PlayerActivity.start(requireContext(), m.id) }
     private var category = "all"
     private var query = ""
-    private var page = 0
-    private var total = 0
     private var loading: Job? = null
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, s: Bundle?): View {
@@ -43,11 +40,6 @@ class LiveFragment : Fragment(), Reselectable {
         val grid = GridLayoutManager(requireContext(), spanCount())
         b.list.layoutManager = grid
         b.list.adapter = adapter
-        b.list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
-            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
-                if (dy > 0 && grid.findLastVisibleItemPosition() >= adapter.itemCount - 4) loadMore()
-            }
-        })
         b.refresh.setOnRefreshListener { reload() }
         b.search.setOnEditorActionListener { v, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
@@ -80,38 +72,28 @@ class LiveFragment : Fragment(), Reselectable {
 
     private fun reload() {
         loading?.cancel()
-        page = 0
-        total = 0
-        adapter.submit(emptyList(), append = false)
-        fetch(1)
-    }
-
-    private fun loadMore() {
-        if (loading?.isActive == true || page == 0 || adapter.itemCount >= total) return
-        fetch(page + 1)
-    }
-
-    private fun fetch(p: Int) {
         b.empty.visibility = View.GONE
-        if (p == 1) b.refresh.isRefreshing = true
+        b.refresh.isRefreshing = true
         loading = viewLifecycleOwner.lifecycleScope.launch {
             try {
-                val res = Api.rooms(category, p, query)
-                page = res.page
-                total = res.total
-                adapter.submit(res.items, append = p > 1)
-                b.liveCount.text = if (total > 0) "$total 个直播间" else ""
-                if (adapter.itemCount == 0) {
+                // 跨零点的比赛可能记在昨天，所以取昨天到今天
+                val all = Api.matches(Times.day(-1), Times.today()).items
+                val q = query.lowercase()
+                val live = all.filter { it.status == 1 && it.inCategory(category) }
+                    .filter { q.isEmpty() || "${it.league} ${it.home} ${it.away}".lowercase().contains(q) }
+                    .sortedWith(compareByDescending<Match> { it.important }.thenBy { it.matchTime })
+                adapter.submit(live)
+                b.liveCount.text = if (live.isNotEmpty()) "${live.size} 场直播" else ""
+                if (live.isEmpty()) {
                     b.empty.text = if (query.isNotEmpty()) "没有找到相关直播" else "当前暂无直播\n可以去「赛程」看看接下来的比赛"
                     b.empty.visibility = View.VISIBLE
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (adapter.itemCount == 0) {
-                    b.empty.text = "加载失败：${e.message}\n下拉重试"
-                    b.empty.visibility = View.VISIBLE
-                }
+                adapter.submit(emptyList())
+                b.empty.text = "加载失败：${e.message}\n下拉重试"
+                b.empty.visibility = View.VISIBLE
             } finally {
                 _b?.refresh?.isRefreshing = false
             }
@@ -119,21 +101,12 @@ class LiveFragment : Fragment(), Reselectable {
     }
 }
 
-class RoomAdapter(private val onClick: (Room) -> Unit) : RecyclerView.Adapter<RoomAdapter.VH>() {
-    private val items = mutableListOf<Room>()
+class RoomAdapter(private val onClick: (Match) -> Unit) : RecyclerView.Adapter<RoomAdapter.VH>() {
+    private var items: List<Match> = emptyList()
 
-    fun submit(list: List<Room>, append: Boolean) {
-        if (!append) {
-            items.clear()
-            items.addAll(list)
-            notifyDataSetChanged()
-        } else {
-            val known = items.mapTo(HashSet()) { it.id }
-            val fresh = list.filter { it.id !in known }
-            val start = items.size
-            items.addAll(fresh)
-            notifyItemRangeInserted(start, fresh.size)
-        }
+    fun submit(list: List<Match>) {
+        items = list
+        notifyDataSetChanged()
     }
 
     override fun getItemCount() = items.size
@@ -142,20 +115,20 @@ class RoomAdapter(private val onClick: (Room) -> Unit) : RecyclerView.Adapter<Ro
         VH(ItemRoomBinding.inflate(LayoutInflater.from(parent.context), parent, false))
 
     override fun onBindViewHolder(holder: VH, position: Int) {
-        val r = items[position]
+        val m = items[position]
         with(holder.b) {
-            title.text = r.title
-            anchor.text = r.anchor
-            league.text = r.league.ifEmpty { "直播" }
-            badge.text = if (r.status == 1) "● LIVE" else "直播"
-            popularity.text = "🔥 ${formatPop(r.popularity)}"
-            cover.load(r.cover) { crossfade(true) }
-            root.setOnClickListener { onClick(r) }
+            title.text = "${m.home} vs ${m.away}"
+            anchor.text = Times.format(m.matchTime, "HH:mm") + " 开赛"
+            league.text = m.league.ifEmpty { "直播" }
+            badge.text = "● LIVE"
+            score.text = m.scoreText
+            popularity.text = m.progress.ifEmpty { "进行中" }
+            homeLogo.load(m.homeLogo) { crossfade(true) }
+            awayLogo.load(m.awayLogo) { crossfade(true) }
+            root.setOnClickListener { onClick(m) }
             root.focusZoom()
         }
     }
-
-    private fun formatPop(n: Int) = if (n >= 10000) String.format("%.1f万", n / 10000f) else n.toString()
 
     class VH(val b: ItemRoomBinding) : RecyclerView.ViewHolder(b.root)
 }
